@@ -1,6 +1,6 @@
 {
   "name": "@vorlaxen-labs/bar-js",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "TypeScript API response builder for Express and Fastify — fluent chaining, consistent JSON schema, request IDs, and optional security headers.",
   "author": "Vorlaxen Labs",
   "keywords": [
