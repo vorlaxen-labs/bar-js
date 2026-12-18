@@ -58,6 +58,16 @@
       "types": "./dist/adapters/fastify/index.d.ts",
       "import": "./dist/adapters/fastify/index.js",
       "require": "./dist/adapters/fastify/index.cjs"
+    },
+    "./adapters/web": {
+      "types": "./dist/adapters/web/index.d.ts",
+      "import": "./dist/adapters/web/index.js",
+      "require": "./dist/adapters/web/index.cjs"
+    },
+    "./openapi": {
+      "types": "./dist/openapi/index.d.ts",
+      "import": "./dist/openapi/index.js",
+      "require": "./dist/openapi/index.cjs"
     }
   },
   "types": "./dist/index.d.ts",
@@ -70,7 +80,7 @@
     "provenance": true
   },
   "scripts": {
-    "build": "tsup src/index.ts src/adapters/express/index.ts src/adapters/fastify/index.ts --format cjs,esm --dts --clean",
+    "build": "tsup src/index.ts src/adapters/express/index.ts src/adapters/fastify/index.ts src/adapters/web/index.ts src/openapi/index.ts --format cjs,esm --dts --treeshake --clean",
     "local-build": "npm run build && yalc push --force",
     "typecheck": "tsc --noEmit",
     "test": "npm run typecheck && jest",

@@ -8,4 +8,14 @@ export interface BaRContext {
    * Request start timestamp (ms)
    */
   start_time: number;
+
+  /**
+   * Gelen `If-None-Match` başlığı. ETag doğrulaması (304) için kullanılır.
+   */
+  if_none_match?: string;
+
+  /**
+   * Gelen `Accept` başlığı.
+   */
+  accept?: string;
 }

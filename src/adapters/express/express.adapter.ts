@@ -45,6 +45,8 @@ export class BarExpressAdapter {
         hooks: this.options.hooks,
         environment: this.options.environment,
         includeStack: this.options.includeStack,
+        maxBodyBytes: this.options.maxBodyBytes,
+        payloadBudgetPolicy: this.options.payloadBudgetPolicy,
       },
       ctx,
     );

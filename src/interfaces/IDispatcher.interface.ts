@@ -1,3 +1,5 @@
+import type { ResponseError } from "./IResponse.interface";
+
 export interface IBaRDispatcher {
   dispatch(result: BaRFinalResult): any;
 }
@@ -18,17 +20,22 @@ export interface BaRCookie {
   options?: CookieOptions;
 }
 
-import type { ResponseError } from "./IResponse.interface";
+/**
+ * Yanıt gövdesi. Zarf alanlarına ek olarak RFC 9457 Problem Details
+ * extension member'ları (`type`, `title`, `detail`, ...) taşıyabilir.
+ */
+export interface BaRResponseBody {
+  success: boolean;
+  message?: string;
+  data: any;
+  timestamp: string;
+  metadata: any;
+  error?: ResponseError;
+  [key: string]: unknown;
+}
 
 export interface BaRFinalResult {
-  body: {
-    success: boolean;
-    message?: string;
-    data: any;
-    timestamp: string;
-    metadata: any;
-    error?: ResponseError;
-  };
+  body: BaRResponseBody;
   statusCode: number;
   headers: Record<string, any>;
   cookies: BaRCookie[];

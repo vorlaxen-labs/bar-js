@@ -4,6 +4,7 @@ import {
   IMetadata,
   OffsetPaginationMeta,
   PaginateOptions,
+  ProblemDetails,
   QueuedCookie,
   ResponseBuilderOptions,
   ResponseError,
@@ -18,6 +19,45 @@ import {
 } from "../interfaces/IDispatcher.interface";
 import { BaRContext } from "../types/bar-context.types";
 import { BaRHookEvent } from "../interfaces";
+import { estimatePayloadBytes } from "../utils/payload-size.util";
+import { computeEtag, etagMatches } from "../utils/etag.util";
+import { buildDeprecationLinks, buildLinkHeader } from "../utils/link.util";
+
+/** Problem gövdesinde zarf alanlarıyla çakışan anahtarlar. */
+const RESERVED_PROBLEM_KEYS = new Set([
+  "type",
+  "title",
+  "status",
+  "detail",
+  "instance",
+  "errors",
+  "success",
+  "message",
+  "data",
+  "timestamp",
+  "metadata",
+  "error",
+]);
+
+export type DeprecationOptions = {
+  /** API'nin kullanımdan kaldırılacağı tarih. */
+  sunset?: string | Date;
+  /** Kullanıcıya yönlendirilecek dokümantasyon bağlantısı. */
+  link?: string;
+  /** Serbest metin not (özel başlık olarak gönderilir). */
+  note?: string;
+};
+
+export type RateLimitOptions = {
+  limit: number;
+  remaining: number;
+  /** Unix saniye cinsinden sıfırlanma zamanı veya bir `Date`. */
+  reset: number | Date;
+  /** `RateLimit-Policy` başlığı için politika adı. */
+  policy?: string;
+  /** Eski `X-RateLimit-*` başlıklarını da gönder. */
+  legacy?: boolean;
+};
 
 export class ResponseBuilder<T = unknown, M extends IMetadata = IMetadata> {
   private _statusCode: number = StatusCodes.SUCCESSFUL.OK;
@@ -28,6 +68,9 @@ export class ResponseBuilder<T = unknown, M extends IMetadata = IMetadata> {
   private _headers: Record<string, HeaderValue> = {};
   private _cookies: QueuedCookie[] = [];
   private _error: ResponseError | undefined;
+  private _problem: ProblemDetails | undefined;
+  private _etag: string | true | undefined;
+  private _degraded: boolean = false;
 
   constructor(
     private readonly dispatcher?: IBaRDispatcher,
@@ -43,6 +86,7 @@ export class ResponseBuilder<T = unknown, M extends IMetadata = IMetadata> {
     this._statusCode = code;
     this._successOverride = undefined;
     this._error = undefined;
+    this._degraded = false;
     return this;
   }
 
@@ -93,6 +137,8 @@ export class ResponseBuilder<T = unknown, M extends IMetadata = IMetadata> {
 
   /**
    * Sets `data` and `metadata.pagination` (offset or cursor strategy).
+   *
+   * `options.links` verildiğinde RFC 8288 `Link` başlığı da üretilir.
    */
   public paginate(data: T, options: PaginateOptions): this {
     if (options.limit <= 0) {
@@ -115,21 +161,28 @@ export class ResponseBuilder<T = unknown, M extends IMetadata = IMetadata> {
           (prevCursor !== null && prevCursor.length > 0),
       };
 
-      return this.data(data).setMeta({ pagination } as unknown as Partial<M>);
+      this.data(data).setMeta({ pagination } as unknown as Partial<M>);
+    } else {
+      const { total, page, limit } = options;
+      const pagination: OffsetPaginationMeta = {
+        strategy: "offset",
+        total,
+        page,
+        limit,
+        total_pages: Math.ceil(total / limit),
+        has_next: page * limit < total,
+        has_prev: page > 1,
+      };
+
+      this.data(data).setMeta({ pagination } as unknown as Partial<M>);
     }
 
-    const { total, page, limit } = options;
-    const pagination: OffsetPaginationMeta = {
-      strategy: "offset",
-      total,
-      page,
-      limit,
-      total_pages: Math.ceil(total / limit),
-      has_next: page * limit < total,
-      has_prev: page > 1,
-    };
+    if (options.links) {
+      const link = buildLinkHeader(options.links);
+      if (link) this.appendLinkHeader(link);
+    }
 
-    return this.data(data).setMeta({ pagination } as unknown as Partial<M>);
+    return this;
   }
 
   /**
@@ -138,6 +191,121 @@ export class ResponseBuilder<T = unknown, M extends IMetadata = IMetadata> {
   public withError(error: ResponseError): this {
     this._error = error;
     return this;
+  }
+
+  /**
+   * Kısmi başarı (degraded) yanıtı: veri döner ama `success` false'tur ve
+   * gövde bir hata taşır.
+   *
+   * @param data - Kısmen üretilmiş veri.
+   * @param error - Alt sistemin hatası.
+   * @param message - İsteğe bağlı kullanıcı mesajı.
+   */
+  public partial(data: T, error: ResponseError, message?: string): this {
+    this._data = data;
+    this._error = error;
+    this._successOverride = false;
+    this._degraded = true;
+    if (message !== undefined) this._message = message;
+    return this;
+  }
+
+  /**
+   * RFC 9457 Problem Details moduna geçer. Gövde `application/problem+json`
+   * olarak gönderilir; zarf alanları extension member olarak korunur.
+   *
+   * @param problem - Problem Details alanları (`type`, `title`, `detail`, ...).
+   */
+  public withProblem(problem: ProblemDetails): this {
+    this._problem = { ...problem };
+    this._successOverride = false;
+    if (!this._headers["Content-Type"]) {
+      this._headers["Content-Type"] = "application/problem+json";
+    }
+    return this;
+  }
+
+  /**
+   * Güçlü ETag üretir ve `If-None-Match` eşleşirse 304 (gövdesiz) döner.
+   *
+   * @param value - Verilmezse gövdenin hash'i kullanılır; verilirse elle ETag.
+   */
+  public withEtag(value: string | true = true): this {
+    this._etag = value;
+    return this;
+  }
+
+  /**
+   * RFC 8594 Deprecation / Sunset başlıklarını ekler.
+   *
+   * @param options - `sunset` tarihi, dokümantasyon `link`i ve serbest `note`.
+   */
+  public deprecate(options: DeprecationOptions = {}): this {
+    const headers: Record<string, HeaderValue> = {};
+
+    if (options.sunset) {
+      const date =
+        typeof options.sunset === "string"
+          ? new Date(options.sunset)
+          : options.sunset;
+
+      if (!Number.isNaN(date.getTime())) {
+        headers["Deprecation"] = `@${Math.floor(date.getTime() / 1000)}`;
+        headers["Sunset"] = date.toUTCString();
+      }
+    }
+
+    if (headers["Deprecation"] === undefined) {
+      headers["Deprecation"] = "true";
+    }
+
+    if (options.note) {
+      headers["X-Deprecation-Note"] = options.note;
+    }
+
+    const links = buildDeprecationLinks(options.link);
+    if (links) this.appendLinkHeader(links);
+
+    return this.setHeaders(headers);
+  }
+
+  /**
+   * `Retry-After` başlığı ekler (saniye sayısı veya tarih).
+   */
+  public retryAfter(seconds: number | Date): this {
+    const value =
+      typeof seconds === "number"
+        ? String(Math.max(0, Math.ceil(seconds)))
+        : seconds.toUTCString();
+    return this.setHeaders("Retry-After", value);
+  }
+
+  /**
+   * Rate limit başlıklarını ekler (RFC 9331 + isteğe bağlı legacy başlıklar).
+   */
+  public rateLimit(options: RateLimitOptions): this {
+    const reset =
+      typeof options.reset === "number"
+        ? options.reset
+        : Math.floor(options.reset.getTime() / 1000);
+
+    const headers: Record<string, HeaderValue> = {
+      "RateLimit-Limit": String(options.limit),
+      "RateLimit-Remaining": String(options.remaining),
+      "RateLimit-Reset": String(reset),
+    };
+
+    if (options.policy) {
+      headers["RateLimit-Policy"] = options.policy;
+    }
+
+    if (options.legacy) {
+      headers["X-RateLimit-Limit"] = String(options.limit);
+      headers["X-RateLimit-Remaining"] = String(options.remaining);
+      headers["X-RateLimit-Reset"] = String(reset);
+    }
+
+    return this.setHeaders(headers);
   }
 
   public setHeaders(key: string, value: HeaderValue): this;
@@ -183,6 +351,16 @@ export class ResponseBuilder<T = unknown, M extends IMetadata = IMetadata> {
     return this;
   }
 
+  /** Var olan `Link` başlığına yeni parçaları ekler. */
+  private appendLinkHeader(link: string): void {
+    const existing = this._headers["Link"];
+    if (typeof existing === "string" && existing.length > 0) {
+      this._headers["Link"] = `${existing}, ${link}`;
+    } else {
+      this._headers["Link"] = link;
+    }
+  }
+
   private resolvePublicErrorMessage(error: unknown): string {
     const isProd = this.options?.environment === "production";
 
@@ -219,7 +397,7 @@ export class ResponseBuilder<T = unknown, M extends IMetadata = IMetadata> {
           message: msg,
         });
 
-      this.options?.hooks?.emit("error", {
+      this.emitEvent("error", {
         error,
         message: msg,
         statusCode: StatusCodes.SERVER_ERROR.INTERNAL_SERVER_ERROR,
@@ -258,10 +436,16 @@ export class ResponseBuilder<T = unknown, M extends IMetadata = IMetadata> {
     return new ResponseAs(this);
   }
 
-  private emitHook(event: BaRHookEvent, result: BaRFinalResult): void {
+  /**
+   * Hook'u örnekleme politikasına göre yayar. Örneklenmeyen olaylarda
+   * payload kopyalanmaz (sıcak yolda `structuredClone` maliyeti düşer).
+   */
+  private emitEvent(event: BaRHookEvent, payload: unknown, clone = false): void {
     const hooks = this.options?.hooks;
     if (!hooks?.hasListeners(event)) return;
-    hooks.emit(event, structuredClone(result));
+    if (!hooks.shouldSample(event, this.context?.request_id)) return;
+
+    hooks.emit(event, clone ? structuredClone(payload) : payload);
   }
 
   /**
@@ -271,13 +455,24 @@ export class ResponseBuilder<T = unknown, M extends IMetadata = IMetadata> {
    * → `before_dispatch` → dispatch → `after_dispatch`
    */
   public build(): BaRFinalResult {
-    this.options?.hooks?.emit("before_build", { statusCode: this._statusCode });
+    this.emitEvent("before_build", { statusCode: this._statusCode });
+
+    const now = new Date();
+    const iso = now.toISOString();
+    const durationMs = this.context
+      ? Math.max(0, now.getTime() - this.context.start_time)
+      : undefined;
 
     const isSuccess =
       this._successOverride ?? (this._statusCode >= 200 && this._statusCode < 400);
 
     const finalMetadata = MetadataFactory.create(
-      { status_code: this._statusCode, ...this._metadata },
+      {
+        status_code: this._statusCode,
+        server_time: iso,
+        ...(durationMs !== undefined ? { duration_ms: durationMs } : {}),
+        ...this._metadata,
+      },
       { request_id: this.context?.request_id },
     );
 
@@ -286,37 +481,116 @@ export class ResponseBuilder<T = unknown, M extends IMetadata = IMetadata> {
     const body: BaRFinalResult["body"] = {
       success: isSuccess,
       data: normalizedData,
-      timestamp: new Date().toISOString(),
+      timestamp: iso,
       metadata: finalMetadata,
     };
 
     if (isSuccess) {
-      body.message =
-        this._message ?? "Operation successful";
+      body.message = this._message ?? "Operation successful";
     } else {
       const fallbackMessage = this._message ?? "Operation failed";
       body.error = this._error ?? {
         code: errorCodeForStatus(this._statusCode),
         message: fallbackMessage,
       };
+
+      if (this._degraded || this._problem) {
+        body.message = this._message ?? fallbackMessage;
+      }
+    }
+
+    if (this._problem) {
+      const problem = this._problem;
+      body.type = problem.type ?? "about:blank";
+      body.title = problem.title ?? errorCodeForStatus(this._statusCode);
+      body.status = problem.status ?? this._statusCode;
+      body.detail = problem.detail ?? this._message;
+
+      if (problem.instance !== undefined) body.instance = problem.instance;
+      if (problem.errors !== undefined) body.errors = problem.errors;
+
+      for (const [key, value] of Object.entries(problem)) {
+        if (RESERVED_PROBLEM_KEYS.has(key)) continue;
+        body[key] = value;
+      }
+
+      if (!this._headers["Content-Type"]) {
+        this._headers["Content-Type"] = "application/problem+json";
+      }
+    }
+
+    let statusCode = this._statusCode;
+
+    // Payload boyut bütçesi.
+    const maxBytes = this.options?.maxBodyBytes;
+    if (maxBytes !== undefined && maxBytes > 0) {
+      const bytes = estimatePayloadBytes(body);
+
+      if (bytes > maxBytes) {
+        this.emitEvent("payload_budget_exceeded", {
+          bytes,
+          limit: maxBytes,
+          statusCode,
+        });
+        this.options?.logger?.warn?.(
+          "BaR response payload exceeds the configured budget",
+          { bytes, limit: maxBytes },
+        );
+
+        if (this.options?.payloadBudgetPolicy === "reject") {
+          statusCode = StatusCodes.CLIENT_ERROR.PAYLOAD_TOO_LARGE;
+          body.success = false;
+          body.data = null;
+          body.message = "Response payload exceeds the configured budget";
+          body.error = {
+            code: "PAYLOAD_TOO_LARGE",
+            message: body.message,
+          };
+        }
+      }
+    }
+
+    // ETag üretimi ve `If-None-Match` doğrulaması (304).
+    if (this._etag !== undefined) {
+      const etag =
+        this._etag === true ? computeEtag(JSON.stringify(body)) : this._etag;
+
+      this._headers["ETag"] = etag;
+
+      if (etagMatches(this.context?.if_none_match, etag)) {
+        statusCode = StatusCodes.REDIRECTION.NOT_MODIFIED;
+      }
+    }
+
+    body.metadata.status_code = statusCode;
+
+    if (durationMs !== undefined && this.options?.timingHeader) {
+      const mode =
+        this.options.timingHeader === true ? "server-timing" : this.options.timingHeader;
+      if ((mode === "server-timing" || mode === "both") && !this._headers["Server-Timing"]) {
+        this._headers["Server-Timing"] = `bar;dur=${durationMs}`;
+      }
+      if ((mode === "x-response-time" || mode === "both") && !this._headers["X-Response-Time"]) {
+        this._headers["X-Response-Time"] = `${durationMs}ms`;
+      }
     }
 
     const result: BaRFinalResult = {
       body,
-      statusCode: this._statusCode,
+      statusCode,
       headers: this._headers,
       cookies: this._cookies,
     };
 
-    this.emitHook("after_build", result);
+    this.emitEvent("after_build", result, true);
     this.options?.logger?.debug?.("BaR built response", result);
 
     if (this.dispatcher) {
-      this.emitHook("before_dispatch", result);
+      this.emitEvent("before_dispatch", result, true);
       const dispatched = this.dispatcher.dispatch(result);
-      this.emitHook("after_dispatch", result);
+      this.emitEvent("after_dispatch", result, true);
       this.options?.logger?.info?.("BaR dispatched response", {
-        statusCode: this._statusCode,
+        statusCode,
         success: isSuccess,
       });
 

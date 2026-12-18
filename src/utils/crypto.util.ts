@@ -2,6 +2,9 @@ import crypto from "crypto";
 
 export class CryptoUtil {
   static generateUUID(): string {
+    if (typeof globalThis.crypto?.randomUUID === "function") {
+      return globalThis.crypto.randomUUID();
+    }
     if (crypto.randomUUID) return crypto.randomUUID();
     return crypto
       .randomBytes(16)

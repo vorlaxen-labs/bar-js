@@ -41,6 +41,8 @@ function applyBarFastify(
         hooks: options.hooks,
         environment: options.environment,
         includeStack: options.includeStack,
+        maxBodyBytes: options.maxBodyBytes,
+        payloadBudgetPolicy: options.payloadBudgetPolicy,
       },
       ctx,
     );
